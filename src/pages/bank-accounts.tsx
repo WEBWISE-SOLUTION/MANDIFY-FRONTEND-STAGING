@@ -24,9 +24,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Search, Plus, Edit, Trash2, ArrowDownToLine, ArrowUpFromLine } from "lucide-react";
+import { Search, Plus, Edit, Trash2, ArrowDownToLine, ArrowUpFromLine, ArrowRightLeft } from "lucide-react";
 import BankAccountForm from "@/components/forms/bank-account-form";
 import ManualBankTransactionForm from "@/components/forms/manual-bank-transaction-form";
+import BankTransferForm from "@/components/forms/bank-transfer-form";
 import { useToast } from "@/hooks/use-toast";
 import { authenticatedApiRequest } from "@/lib/auth";
 import { PaginationOptions, PaginatedResult, BankAccount } from "../../shared/schema";
@@ -52,6 +53,8 @@ export default function BankAccounts() {
   const [isTransactionFormOpen, setIsTransactionFormOpen] = useState(false);
   const [selectedBankAccountForTransaction, setSelectedBankAccountForTransaction] = useState<BankAccount | null>(null);
   const [selectedTransactionType, setSelectedTransactionType] = useState<'deposit' | 'withdrawal' | null>(null);
+  const [isTransferFormOpen, setIsTransferFormOpen] = useState(false);
+  const [selectedSourceAccountForTransfer, setSelectedSourceAccountForTransfer] = useState<BankAccount | null>(null);
 
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -152,6 +155,18 @@ export default function BankAccounts() {
     setSelectedBankAccountForTransaction(bankAccount);
     setSelectedTransactionType('withdrawal');
     setIsTransactionFormOpen(true);
+  };
+
+  const handleTransfer = (bankAccount: BankAccount) => {
+    setSelectedSourceAccountForTransfer(bankAccount);
+    setIsTransferFormOpen(true);
+  };
+
+  const handleCloseTransferForm = (open: boolean) => {
+    setIsTransferFormOpen(open);
+    if (!open) {
+      setSelectedSourceAccountForTransfer(null);
+    }
   };
 
   const handleCloseTransactionForm = (open: boolean) => {
@@ -328,6 +343,16 @@ export default function BankAccounts() {
                   <ArrowUpFromLine className="h-4 w-4" />
                 </Button>
               </PermissionGuard>
+              <PermissionGuard permission={PERMISSIONS.CREATE_PAYMENTS}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => handleTransfer(item)}
+                  title="Transfer"
+                >
+                  <ArrowRightLeft className="h-4 w-4" />
+                </Button>
+              </PermissionGuard>
             </>
           )}
           <PermissionGuard permission={PERMISSIONS.EDIT_PAYMENTS}>
@@ -459,6 +484,12 @@ export default function BankAccounts() {
           onOpenChange={handleCloseTransactionForm}
           preSelectedBankAccountId={selectedBankAccountForTransaction?.id}
           preSelectedTransactionType={selectedTransactionType || undefined}
+        />
+
+        <BankTransferForm
+          open={isTransferFormOpen}
+          onOpenChange={handleCloseTransferForm}
+          preSelectedSourceAccountId={selectedSourceAccountForTransfer?.id}
         />
 
         <AlertDialog open={isDeleteDialogOpen} onOpenChange={setIsDeleteDialogOpen}>

@@ -40,6 +40,7 @@ import {
   AlertCircle,
   FileText,
   Trash2,
+  Edit,
   Info
 } from "lucide-react";
 import { AsyncVendorSelect } from "@/components/ui/async-vendor-select";
@@ -66,6 +67,8 @@ import { PermissionGuard } from "@/components/ui/permission-guard";
 import { PERMISSIONS } from "../../shared/permissions";
 import { useToast } from "@/hooks/use-toast";
 import type { AccountType } from "../../shared/schema";
+import ManualBankTransactionForm from "@/components/forms/manual-bank-transaction-form";
+import BankTransferForm from "@/components/forms/bank-transfer-form";
 
 /**
  * Helper function to compute remaining credit/overdraft limit for bank accounts.
@@ -119,7 +122,12 @@ export default function Ledgers() {
   
   // Delete dialog state
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [transactionToDelete, setTransactionToDelete] = useState<{ bankAccountId: string; transactionId: string } | null>(null);
+  const [transactionToDelete, setTransactionToDelete] = useState<{ bankAccountId: string; transactionId: string; referenceId?: string | null; referenceType: string } | null>(null);
+  
+  // Edit dialog state
+  const [editDepositWithdrawalDialogOpen, setEditDepositWithdrawalDialogOpen] = useState(false);
+  const [editTransferDialogOpen, setEditTransferDialogOpen] = useState(false);
+  const [transactionToEdit, setTransactionToEdit] = useState<any>(null);
   
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -262,7 +270,31 @@ export default function Ledgers() {
 
   // Delete mutation
   const deleteTransactionMutation = useMutation({
-    mutationFn: async ({ bankAccountId, transactionId }: { bankAccountId: string; transactionId: string }) => {
+    mutationFn: async ({ 
+      bankAccountId, 
+      transactionId, 
+      referenceId, 
+      referenceType 
+    }: { 
+      bankAccountId: string; 
+      transactionId: string; 
+      referenceId?: string | null; 
+      referenceType: string;
+    }) => {
+      // If it's a bank transfer, use the transfer deletion endpoint
+      if ((referenceType === 'Bank Transfer Out' || referenceType === 'Bank Transfer In') && referenceId) {
+        const response = await authenticatedApiRequest(
+          "DELETE",
+          `/api/bank-accounts/transfers/${referenceId}`
+        );
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          throw new Error(errorData.error || "Failed to delete transfer");
+        }
+        return response.json().catch(() => null);
+      }
+      
+      // Otherwise, use the regular transaction deletion endpoint
       const response = await authenticatedApiRequest(
         "DELETE",
         `/api/bank-accounts/${bankAccountId}/transactions/${transactionId}`
@@ -309,9 +341,50 @@ export default function Ledgers() {
   const errorMessage = bankAccountsErrorMsg;
 
   // Helper functions for delete functionality
-  const handleDeleteTransaction = (bankAccountId: string, transactionId: string) => {
-    setTransactionToDelete({ bankAccountId, transactionId });
+  const handleDeleteTransaction = (
+    bankAccountId: string, 
+    transactionId: string, 
+    referenceId: string | null, 
+    referenceType: string
+  ) => {
+    setTransactionToDelete({ bankAccountId, transactionId, referenceId, referenceType });
     setDeleteDialogOpen(true);
+  };
+  
+  // Helper functions for edit functionality
+  const handleEditTransaction = (entry: any, bankAccountId: string) => {
+    // For transfers
+    if (entry.referenceType === 'Bank Transfer Out' || entry.referenceType === 'Bank Transfer In') {
+      // Backend now provides both account IDs directly
+      setTransactionToEdit({
+        id: entry.referenceId,
+        sourceAccountId: entry.sourceAccountId,
+        destinationAccountId: entry.destinationAccountId,
+        amount: entry.debit > 0 ? String(entry.debit) : String(entry.credit),
+        date: entry.date,
+      });
+      setEditTransferDialogOpen(true);
+    } else {
+      // For deposits/withdrawals
+      const transactionType = entry.referenceType === 'Bank Deposit' ? 'deposit' : 'withdrawal';
+      const source = entry.referenceType === 'Bank Deposit' 
+        ? (entry.description?.includes('CASH') ? 'cash' : 'external')
+        : undefined;
+      const destination = entry.referenceType === 'Bank Withdrawal'
+        ? (entry.description?.includes('CASH') ? 'cash' : 'external')
+        : undefined;
+      
+      setTransactionToEdit({
+        id: entry.id,
+        transactionType,
+        bankAccountId,
+        amount: entry.credit > 0 ? String(entry.credit) : String(entry.debit),
+        date: entry.date,
+        source,
+        destination,
+      });
+      setEditDepositWithdrawalDialogOpen(true);
+    }
   };
 
   const confirmDeleteTransaction = () => {
@@ -328,8 +401,12 @@ export default function Ledgers() {
   // Helper function to check if a transaction is manually created (can be deleted)
   const isManualTransaction = (t: any) =>
     !t.isBalanceEntry &&
-    (t.referenceType === 'Bank Deposit' || t.referenceType === 'Bank Withdrawal') &&
-    (t.referenceId == null);
+    (
+      // Manual deposits/withdrawals (no referenceId)
+      ((t.referenceType === 'Bank Deposit' || t.referenceType === 'Bank Withdrawal') && t.referenceId == null) ||
+      // Bank transfers (have referenceId linking both entries)
+      ((t.referenceType === 'Bank Transfer Out' || t.referenceType === 'Bank Transfer In') && t.referenceId != null)
+    );
 
   // Memoized period totals for vendor ledger
   const vendorTotalPurchases = useMemo(() => {
@@ -821,17 +898,36 @@ export default function Ledgers() {
                                 </TableCell>
                                 <TableCell>
                                   {isManualTransaction(entry) && entry.id && selectedBankAccount !== "all" ? (
-                                    <PermissionGuard permission={PERMISSIONS.DELETE_PAYMENTS}>
-                                      <Button
-                                        variant="ghost"
-                                        size="sm"
-                                        onClick={() => handleDeleteTransaction(selectedBankAccount, entry.id)}
-                                        disabled={deleteTransactionMutation.isPending}
-                                        className="h-8 w-8 p-0 text-destructive hover:text-destructive hover:bg-destructive/10"
-                                      >
-                                        <Trash2 className="h-4 w-4" />
-                                      </Button>
-                                    </PermissionGuard>
+                                    <div className="flex items-center gap-1">
+                                      <PermissionGuard permission={PERMISSIONS.UPDATE_PAYMENTS}>
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          onClick={() => handleEditTransaction(entry, selectedBankAccount)}
+                                          className="h-8 w-8 p-0 hover:bg-primary/10"
+                                          title="Edit transaction"
+                                        >
+                                          <Edit className="h-4 w-4" />
+                                        </Button>
+                                      </PermissionGuard>
+                                      <PermissionGuard permission={PERMISSIONS.DELETE_PAYMENTS}>
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          onClick={() => handleDeleteTransaction(
+                                            selectedBankAccount, 
+                                            entry.id, 
+                                            entry.referenceId, 
+                                            entry.referenceType
+                                          )}
+                                          disabled={deleteTransactionMutation.isPending}
+                                          className="h-8 w-8 p-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                                          title="Delete transaction"
+                                        >
+                                          <Trash2 className="h-4 w-4" />
+                                        </Button>
+                                      </PermissionGuard>
+                                    </div>
                                   ) : (
                                     <span className="text-muted-foreground text-xs">-</span>
                                   )}
@@ -1387,7 +1483,10 @@ export default function Ledgers() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Transaction</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete this transaction? This action cannot be undone and will also remove any related cashbook entries.
+              {transactionToDelete?.referenceType === 'Bank Transfer Out' || transactionToDelete?.referenceType === 'Bank Transfer In' 
+                ? "Are you sure you want to delete this bank transfer? This action cannot be undone and will remove both the source and destination entries, recalculating balances for both accounts."
+                : "Are you sure you want to delete this transaction? This action cannot be undone and will also remove any related cashbook entries."
+              }
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -1402,4 +1501,39 @@ export default function Ledgers() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </AppLayout>);}
+
+      {/* Edit Deposit/Withdrawal Dialog */}
+      {transactionToEdit && transactionToEdit.transactionType && (
+        <ManualBankTransactionForm
+          open={editDepositWithdrawalDialogOpen}
+          onOpenChange={setEditDepositWithdrawalDialogOpen}
+          preSelectedBankAccountId={transactionToEdit.bankAccountId}
+          preSelectedTransactionType={transactionToEdit.transactionType}
+          editMode={true}
+          existingTransaction={{
+            id: transactionToEdit.id,
+            amount: transactionToEdit.amount,
+            date: transactionToEdit.date,
+            source: transactionToEdit.source,
+            destination: transactionToEdit.destination,
+          }}
+        />
+      )}
+
+      {/* Edit Transfer Dialog */}
+      {transactionToEdit && transactionToEdit.id && !transactionToEdit.transactionType && (
+        <BankTransferForm
+          open={editTransferDialogOpen}
+          onOpenChange={setEditTransferDialogOpen}
+          editMode={true}
+          existingTransfer={{
+            id: transactionToEdit.id,
+            sourceAccountId: transactionToEdit.sourceAccountId,
+            destinationAccountId: transactionToEdit.destinationAccountId,
+            amount: transactionToEdit.amount,
+            date: transactionToEdit.date,
+          }}
+        />
+      )}
+    </AppLayout>);
+}

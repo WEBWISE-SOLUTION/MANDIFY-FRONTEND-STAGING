@@ -36,13 +36,26 @@ import { authenticatedApiRequest } from '@/lib/auth';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { BankAccount, TenantSettings } from '../../../shared/schema';
 
+// TypeScript interfaces for day closing balance API responses
+interface DayClosingBalanceResponse {
+  date: string;
+  balance: string;
+  accountName: string;
+  accountNumber: string;
+}
+
+interface CashDayClosingBalanceResponse {
+  date: string;
+  balance: string;
+}
+
 type ManualBankTransactionFormData = {
   transactionType: 'deposit' | 'withdrawal';
   bankAccountId: string;
   amount: string;
   date: string;
-  description: string;
   source?: 'cash' | 'external';
+  destination?: 'cash' | 'external';
 };
 
 interface ManualBankTransactionFormProps {
@@ -50,6 +63,14 @@ interface ManualBankTransactionFormProps {
   onOpenChange: (open: boolean) => void;
   preSelectedBankAccountId?: string;
   preSelectedTransactionType?: 'deposit' | 'withdrawal';
+  editMode?: boolean;
+  existingTransaction?: {
+    id: string;
+    amount: string;
+    date: Date;
+    source?: 'cash' | 'external';
+    destination?: 'cash' | 'external';
+  };
 }
 
 function ManualBankTransactionFormComponent({
@@ -57,6 +78,8 @@ function ManualBankTransactionFormComponent({
   onOpenChange,
   preSelectedBankAccountId,
   preSelectedTransactionType,
+  editMode = false,
+  existingTransaction,
 }: ManualBankTransactionFormProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -83,6 +106,17 @@ function ManualBankTransactionFormComponent({
     cashBalanceRef.current = cashBalance;
   }, [cashBalance]);
 
+  // Fetch bank accounts (must be before schema creation)
+  const { data: bankAccounts = [], isLoading: isLoadingBankAccounts } = useQuery({
+    queryKey: ["/api/bank-accounts"],
+    queryFn: async () => {
+      const res = await authenticatedApiRequest("GET", "/api/bank-accounts");
+      const result = await res.json();
+      return Array.isArray(result) ? result : (result.data || []);
+    },
+    select: (accounts: BankAccount[]) => accounts.filter(a => a.isActive),
+  });
+
   // Create stable schema with superRefine for dynamic validation
   const manualBankTransactionSchema = useMemo(() => {
     return z.object({
@@ -93,8 +127,8 @@ function ManualBankTransactionFormComponent({
         return !isNaN(num) && num > 0;
       }, 'Amount must be a positive number'),
       date: z.string().min(1, 'Date is required'),
-      description: z.string().min(1, 'Description is required'),
-      source: z.enum(['cash', 'external']).optional()
+      source: z.enum(['cash', 'external']).optional(),
+      destination: z.enum(['cash', 'external']).optional()
     }).refine((data) => {
       // If transaction type is deposit, source is required
       if (data.transactionType === 'deposit' && !data.source) {
@@ -104,6 +138,15 @@ function ManualBankTransactionFormComponent({
     }, {
       message: 'Source is required for deposits',
       path: ['source']
+    }).refine((data) => {
+      // If transaction type is withdrawal, destination is required
+      if (data.transactionType === 'withdrawal' && !data.destination) {
+        return false;
+      }
+      return true;
+    }, {
+      message: 'Destination is required for withdrawals',
+      path: ['destination']
     }).superRefine((data, ctx) => {
       // Validate cash balance for cash deposits using current ref value
       if (data.transactionType === 'deposit' && data.source === 'cash') {
@@ -117,79 +160,162 @@ function ManualBankTransactionFormComponent({
           });
         }
       }
+
+      // Advisory client-side check for withdrawals on Savings/Current for today or future dates
+      if (data.transactionType === 'withdrawal') {
+        const selectedAccount = (bankAccounts || []).find(a => a.id === data.bankAccountId);
+        if (selectedAccount && selectedAccount.accountType !== 'CC' && selectedAccount.accountType !== 'OD') {
+          const withdrawalAmount = parseFloat(data.amount);
+          const currentBalance = parseFloat(String(selectedAccount.balance || '0'));
+
+          // Compare dates (only date part)
+          const today = new Date();
+          today.setHours(0,0,0,0);
+          const selectedDate = new Date(data.date);
+          selectedDate.setHours(0,0,0,0);
+
+          if (!isNaN(withdrawalAmount) && selectedDate >= today && withdrawalAmount > currentBalance) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: `Advisory: Amount exceeds current bank balance ₹${currentBalance.toFixed(2)} for this account`,
+              path: ['amount']
+            });
+          }
+        }
+      }
     });
-  }, []);
+  }, [bankAccounts]);
 
   // Initialize form with dynamic schema
   const form = useForm<ManualBankTransactionFormData>({
     resolver: zodResolver(manualBankTransactionSchema),
-    defaultValues: {
-      transactionType: preSelectedTransactionType || 'deposit',
-      bankAccountId: preSelectedBankAccountId || '',
-      amount: '',
-      date: new Date().toISOString().split('T')[0],
-      description: '',
-      source: 'external',
-    },
+    defaultValues: editMode && existingTransaction
+      ? {
+          transactionType: preSelectedTransactionType || 'deposit',
+          bankAccountId: preSelectedBankAccountId || '',
+          amount: existingTransaction.amount,
+          date: new Date(existingTransaction.date).toISOString().split('T')[0],
+          source: existingTransaction.source || 'external',
+          destination: existingTransaction.destination || 'external',
+        }
+      : {
+          transactionType: preSelectedTransactionType || 'deposit',
+          bankAccountId: preSelectedBankAccountId || '',
+          amount: '',
+          date: new Date().toISOString().split('T')[0],
+          source: 'external',
+          destination: 'external',
+        },
   });
 
   const watchedTransactionType = form.watch('transactionType');
   const watchedSource = form.watch('source');
+  const watchedDestination = form.watch('destination');
+  const watchedDate = form.watch('date');
+  const watchedBankAccountId = form.watch('bankAccountId');
 
-  // Fetch bank accounts
-  const { data: bankAccounts = [], isLoading: isLoadingBankAccounts } = useQuery({
-    queryKey: ["/api/bank-accounts"],
+  // Fetch bank day closing balance
+  const { data: bankDayBalance, isLoading: isLoadingBankBalance } = useQuery<DayClosingBalanceResponse | null>({
+    queryKey: ['/api/bank-accounts', watchedBankAccountId, 'day-closing-balance', watchedDate],
     queryFn: async () => {
-      const res = await authenticatedApiRequest("GET", "/api/bank-accounts");
-      const result = await res.json();
-      return Array.isArray(result) ? result : (result.data || []);
+      if (!watchedBankAccountId || !watchedDate) return null;
+      const res = await authenticatedApiRequest(
+        'GET',
+        `/api/bank-accounts/${watchedBankAccountId}/day-closing-balance?date=${watchedDate}`
+      );
+      if (!res.ok) {
+        throw new Error(`Failed to fetch bank day closing balance: ${res.status} ${res.statusText}`);
+      }
+      return res.json();
     },
-    select: (accounts: BankAccount[]) => accounts.filter(a => a.isActive),
+    enabled: !!watchedBankAccountId && !!watchedDate,
   });
 
-  // Effect for pre-selection
+  // Fetch cash day closing balance (for deposits from cash or withdrawals to cash)
+  const { data: cashDayBalance, isLoading: isLoadingCashBalance } = useQuery<CashDayClosingBalanceResponse | null>({
+    queryKey: ['/api/cash/day-closing-balance', watchedDate],
+    queryFn: async () => {
+      if (!watchedDate) return null;
+      const res = await authenticatedApiRequest(
+        'GET',
+        `/api/cash/day-closing-balance?date=${watchedDate}`
+      );
+      if (!res.ok) {
+        throw new Error(`Failed to fetch cash day closing balance: ${res.status} ${res.statusText}`);
+      }
+      return res.json();
+    },
+    enabled: !!watchedDate && (
+      (watchedTransactionType === 'deposit' && watchedSource === 'cash') ||
+      (watchedTransactionType === 'withdrawal' && watchedDestination === 'cash')
+    ),
+  });
+
+  // Effect for pre-selection and edit mode data population
   useEffect(() => {
     if (open) {
-      if (preSelectedBankAccountId) {
-        form.setValue('bankAccountId', preSelectedBankAccountId);
-      }
-      if (preSelectedTransactionType) {
-        form.setValue('transactionType', preSelectedTransactionType);
+      if (editMode && existingTransaction) {
+        // Reset form with existing transaction data
+        form.reset({
+          transactionType: preSelectedTransactionType || 'deposit',
+          bankAccountId: preSelectedBankAccountId || '',
+          amount: existingTransaction.amount,
+          date: new Date(existingTransaction.date).toISOString().split('T')[0],
+          source: existingTransaction.source || 'external',
+          destination: existingTransaction.destination || 'external',
+        });
+      } else {
+        // Handle pre-selection for new transactions
+        if (preSelectedBankAccountId) {
+          form.setValue('bankAccountId', preSelectedBankAccountId);
+        }
+        if (preSelectedTransactionType) {
+          form.setValue('transactionType', preSelectedTransactionType);
+        }
       }
     }
-  }, [open, preSelectedBankAccountId, preSelectedTransactionType, form]);
+  }, [open, preSelectedBankAccountId, preSelectedTransactionType, editMode, existingTransaction, form]);
 
   // Mutation for transaction submission
   const transactionMutation = useMutation({
     mutationFn: async (data: ManualBankTransactionFormData) => {
-      const endpoint = data.transactionType === 'deposit' 
+      const baseEndpoint = data.transactionType === 'deposit' 
         ? `/api/bank-accounts/${data.bankAccountId}/deposit`
         : `/api/bank-accounts/${data.bankAccountId}/withdrawal`;
+      
+      const endpoint = editMode && existingTransaction
+        ? `${baseEndpoint}/${existingTransaction.id}`
+        : baseEndpoint;
+      
+      const method = editMode ? "PUT" : "POST";
       
       const payload = data.transactionType === 'deposit'
         ? {
             amount: data.amount,
             date: data.date,
-            description: data.description,
             source: data.source,
           }
         : {
             amount: data.amount,
             date: data.date,
-            description: data.description,
+            destination: data.destination,
           };
 
-      const response = await authenticatedApiRequest("POST", endpoint, payload);
+      const response = await authenticatedApiRequest(method, endpoint, payload);
       return response.json();
     },
     onSuccess: (_data, variables) => {
       const kind = variables.transactionType;
+      const action = editMode ? 'updated' : 'recorded';
       toast({
         title: 'Success',
-        description: `Bank ${kind} recorded successfully`,
+        description: `Bank ${kind} ${action} successfully`,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/bank-accounts"] });
       queryClient.invalidateQueries({ queryKey: ["/api/ledgers"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/bankbook"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/cashbook"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/tenants/current/settings"] });
       onOpenChange(false);
       form.reset();
     },
@@ -213,7 +339,10 @@ function ManualBankTransactionFormComponent({
       <DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
-            {isDeposit ? 'Record Bank Deposit' : 'Record Bank Withdrawal'}
+            {editMode 
+              ? (isDeposit ? 'Edit Bank Deposit' : 'Edit Bank Withdrawal')
+              : (isDeposit ? 'Record Bank Deposit' : 'Record Bank Withdrawal')
+            }
           </DialogTitle>
         </DialogHeader>
 
@@ -319,6 +448,48 @@ function ManualBankTransactionFormComponent({
                 )}
               />
 
+              {/* Bank Day Closing Balance Display */}
+              {watchedBankAccountId && watchedDate && (
+                <div className="md:col-span-2">
+                  {isLoadingBankBalance ? (
+                    <div className="flex items-center gap-2 p-3 bg-muted/50 rounded-md">
+                      <span className="text-sm text-muted-foreground">Loading balance...</span>
+                    </div>
+                  ) : bankDayBalance ? (
+                    <div className="flex items-center gap-2 p-3 bg-blue-50 dark:bg-blue-950 rounded-md">
+                      <span className="text-sm font-medium">
+                        Day Closing Balance ({new Date(watchedDate).toLocaleDateString()}):
+                      </span>
+                      <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">
+                        ₹{parseFloat(bankDayBalance.balance).toFixed(2)}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
+              {/* Cash Day Closing Balance Display */}
+              {watchedDate && 
+               ((watchedTransactionType === 'deposit' && watchedSource === 'cash') ||
+                (watchedTransactionType === 'withdrawal' && watchedDestination === 'cash')) && (
+                <div className="md:col-span-2">
+                  {isLoadingCashBalance ? (
+                    <div className="flex items-center gap-2 p-3 bg-muted/50 rounded-md">
+                      <span className="text-sm text-muted-foreground">Loading cash balance...</span>
+                    </div>
+                  ) : cashDayBalance ? (
+                    <div className="flex items-center gap-2 p-3 bg-amber-50 dark:bg-amber-950 rounded-md">
+                      <span className="text-sm font-medium">
+                        Cash Day Closing Balance ({new Date(watchedDate).toLocaleDateString()}):
+                      </span>
+                      <span className="text-sm font-semibold text-amber-600 dark:text-amber-400">
+                        ₹{parseFloat(cashDayBalance.balance).toFixed(2)}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+
               {/* Source - conditional for deposits only */}
               {watchedTransactionType === 'deposit' && (
                 <div className="md:col-span-2">
@@ -352,6 +523,57 @@ function ManualBankTransactionFormComponent({
                 </div>
               )}
 
+              {/* Destination - conditional for withdrawals only */}
+              {watchedTransactionType === 'withdrawal' && (
+                <div className="md:col-span-2">
+                  <FormField
+                    control={form.control}
+                    name="destination"
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Destination</FormLabel>
+                        <FormControl>
+                          <RadioGroup
+                            onValueChange={field.onChange}
+                            value={field.value}
+                            className="flex flex-row space-x-6"
+                            data-testid="radio-transaction-destination"
+                          >
+                            <div className="flex items-center space-x-2">
+                              <RadioGroupItem value="cash" id="cash-destination" />
+                              <label htmlFor="cash-destination">Cash</label>
+                            </div>
+                            <div className="flex items-center space-x-2">
+                              <RadioGroupItem value="external" id="external-destination" />
+                              <label htmlFor="external-destination">External</label>
+                            </div>
+                          </RadioGroup>
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </div>
+              )}
+
+              {/* Cash Balance Display for withdrawals to cash */}
+              {watchedTransactionType === 'withdrawal' && watchedDestination === 'cash' && (
+                <div className="md:col-span-2">
+                  {isLoadingTenantSettings ? (
+                    <div className="flex items-center gap-2 p-3 bg-muted/50 rounded-md">
+                      <span className="text-sm text-muted-foreground">Loading cash balance...</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 p-3 bg-green-50 dark:bg-green-950 rounded-md">
+                      <span className="text-sm font-medium">Cash will be increased by withdrawal amount</span>
+                      <span className="text-sm font-semibold text-green-600 dark:text-green-400">
+                        New Balance: ₹{(parseFloat(cashBalance) + parseFloat(form.watch('amount') || '0')).toFixed(2)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Cash Balance Display */}
               {watchedTransactionType === 'deposit' && watchedSource === 'cash' && (
                 <div className="md:col-span-2">
@@ -370,27 +592,6 @@ function ManualBankTransactionFormComponent({
                 </div>
               )}
 
-              {/* Description */}
-              <div className="md:col-span-2">
-                <FormField
-                  control={form.control}
-                  name="description"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Description</FormLabel>
-                      <FormControl>
-                        <Textarea
-                          placeholder="Enter transaction description"
-                          className="min-h-[80px]"
-                          {...field}
-                          data-testid="textarea-transaction-description"
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              </div>
             </div>
 
             {/* Action Buttons */}

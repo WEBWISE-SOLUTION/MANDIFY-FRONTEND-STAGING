@@ -1054,7 +1054,6 @@ export const insertBankDepositSchema = z.object({
     }
     return val;
   }),
-  description: z.string().min(1, "Description is required").transform(toUpperCase),
   source: z.enum(['cash', 'external'], {
     errorMap: () => ({ message: "Source must be either 'cash' or 'external'" })
   })
@@ -1074,7 +1073,9 @@ export const insertBankWithdrawalSchema = z.object({
     }
     return val;
   }),
-  description: z.string().min(1, "Description is required").transform(toUpperCase)
+  destination: z.enum(['cash', 'external'], {
+    errorMap: () => ({ message: "Destination must be either 'cash' or 'external'" })
+  })
 }).refine((data) => {
   const amount = parseFloat(data.amount);
   return !isNaN(amount) && amount > 0;
